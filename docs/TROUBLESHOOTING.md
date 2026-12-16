@@ -1,4 +1,4 @@
-# Troubleshooting — 1.0.0
+# Troubleshooting — 1.0.1
 
 The assistant is designed to run unattended. It does not require a separate DSM login, NAS address configuration or a normal approval dialog. Previews and converted video delivery are distinct operations: a successful thumbnail or original video playback is not proof that the NAS has accepted a converted video.
 
@@ -16,6 +16,25 @@ The report is intentionally in a common technical vocabulary (English) for suppo
 ## Clear debug logs
 
 In General Settings, select **Clear debug logs**, then confirm the destructive action. Cancel is the default. The current and rotated event files are removed under the shared writer lock; logging resumes automatically. This does not stop processing or remove preferences, trust records, media, delivery state, separate launcher/system logs or exported reports. Export first to retain the history. The automatic five-file, 1 MiB-per-file retention limit applies regardless of manual clearing.
+
+## Missing tray icon or unexpected shutdown
+
+The Settings launcher works even without a visible tray. A running Python tray process and `Status=Active` alone do not prove that the desktop watcher registered the icon. Version 1.0.1 detects and repairs missing registration on watcher changes, unregistration signals and a 15-second fallback check. It requires a working StatusNotifier/AppIndicator host; it cannot force an unsupported or disabled desktop extension to display an icon.
+
+If the icon is missing, open Settings through GNOME and export diagnostics. The relevant events are `tray_registered`, `tray_registration_failed`, `tray_registration_restored`, `tray_failed`, `service_failed` and `service_restarted`. Repeated successful verification does not add log entries. Browser reconnections within 90 seconds are coalesced into a single connection period; a quiet log does not mean the browser has stopped making capability checks. Inspect service journals if a process was killed before it could record its own exit.
+
+Read-only checks:
+
+```sh
+systemctl --user show synology-image-assistant.service synology-image-assistant-tray.service -p ActiveState -p Result -p ExecMainStatus -p NRestarts
+busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems
+busctl --user get-property org.kde.StatusNotifierItem.ImageAssistant /StatusNotifierItem org.kde.StatusNotifierItem Status
+journalctl --user -u synology-image-assistant.service -u synology-image-assistant-tray.service --since "30 minutes ago" --no-pager
+```
+
+If recovery does not restore the icon, restart only the tray with `systemctl --user restart synology-image-assistant-tray.service`; this does not intentionally stop the running media backend. In GNOME, confirm AppIndicator support is enabled. If a failure exceeds systemd's restart limit, investigate before starting again. Review journal output for private information before sharing.
+
+Use the application's **Exit** action for safe shutdown. An idle connection should not impose a WebSocket heartbeat timeout; active media jobs may still delay shutdown. On successful Exit both user services should be inactive and no restart should occur. A raw systemd stop or machine shutdown has a finite timeout and does not guarantee completion of an active delivery. Uncertain delivery must not be blindly replayed.
 
 ## Security and delivery failures
 

@@ -1,22 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bounded private structured events. No raw requests, filenames or exceptions."""
-import fcntl, json, os, re, stat, ipaddress, tempfile
+import fcntl, json, os, re, stat, ipaddress, tempfile, subprocess
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 MAX_BYTES=1024*1024
 FILES=5
-EVENTS=frozenset('tray_started tray_stopped shutdown_requested shutdown_finished core_started core_stopped core_failed gateway_started gateway_stopped browser_connected browser_disconnected browser_rejected request_started request_finished preview_generated source_retained video_requested conversion_started conversion_finished conversion_failed upload_started upload_finished security_route security_certificate security_blocked service_error'.split())
+EVENTS=frozenset('tray_started tray_stopped tray_failed tray_registered tray_registration_failed tray_registration_restored service_failed service_restarted shutdown_requested shutdown_finished core_started core_stopped core_failed gateway_started gateway_stopped browser_connected browser_disconnected browser_rejected request_started request_finished preview_generated source_retained video_requested conversion_started conversion_finished conversion_failed upload_started upload_finished security_route security_certificate security_blocked service_error'.split())
 TEXT={
  'operation':{'capability','upload','slice_upload','download','video_upload'},
  'route':{'direct','routed'},
+ 'component':{'tray','backend'},
  'verification':{'stored_pin','firefox_exception','system_ca','local_first_use'},
- 'reason':{'invalid_destination','private_address_required','route_unavailable','route_invalid','route_changed','trust_revoked','certificate_changed','certificate_expired','certificate_not_yet_valid','firefox_mismatch','certificate_untrusted_routed','certificate_inspection_failed','trust_store_failed','invalid_upload','invalid_media','redirect_refused','upload_certificate_failed','transport_failed','request_invalid','conversion_failed','expired_transaction','delivery_uncertain','busy','startup_failed','invalid_origin','shutdown_failed'},
+ 'reason':{'invalid_destination','private_address_required','route_unavailable','route_invalid','route_changed','trust_revoked','certificate_changed','certificate_expired','certificate_not_yet_valid','firefox_mismatch','certificate_untrusted_routed','certificate_inspection_failed','trust_store_failed','invalid_upload','invalid_media','redirect_refused','upload_certificate_failed','transport_failed','request_invalid','conversion_failed','expired_transaction','delivery_uncertain','busy','startup_failed','invalid_origin','shutdown_failed','dbus_name_lost','child_exited','child_shutdown_failed','unexpected_tray_exit'},
  'format':{'JPEG','JPG','PNG','GIF','WEBP','TIFF','BMP','HEIC','HEIF','AVIF','VIDEO','MPO','ICO','RAW'},
  'encoder':{'cpu','vaapi','libx264','h264_vaapi','software','auto'},
 }
-NUM={'bytes','duration_ms','port','code','output_bytes'}
+NUM={'bytes','duration_ms','port','code','output_bytes','count'}
 
 def directory():
     return Path(os.environ.get('XDG_STATE_HOME',Path.home()/'.local/state'))/'synology-image-assistant'/'diagnostics'
@@ -71,6 +72,17 @@ def event(name,**fields):
     except (OSError,ValueError):
         # A logging failure must never weaken authorization or break processing.
         print('Diagnostic log unavailable; check private state directory permissions',flush=True)
+
+def record_restart(component):
+    """Record systemd's restart count without exposing invocation identifiers."""
+    units={'backend':'synology-image-assistant.service','tray':'synology-image-assistant-tray.service'}
+    if component not in units: return
+    try:
+        result=subprocess.run(['systemctl','--user','show',units[component],'-p','NRestarts','--value'],capture_output=True,text=True,timeout=2,check=True)
+        count=int(result.stdout.strip())
+    except (OSError,ValueError,subprocess.SubprocessError): return
+    if count>0: event('service_restarted',component=component,count=count)
+
 
 def clear_logs():
     """Remove only retained diagnostic event files under the writer's lock."""

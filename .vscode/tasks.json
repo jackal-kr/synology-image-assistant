@@ -1,0 +1,36 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "1. Build DEB dist",
+      "type": "process",
+      "command": "bash",
+      "args": ["scripts/build-deb.sh", "dist"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "2. Push to GitHub",
+      "type": "process",
+      "command": "bash",
+      "args": ["scripts/release.sh", "push", "${input:commitMessage}"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true }
+    },
+    {
+      "label": "3. Publish dist",
+      "type": "process",
+      "command": "bash",
+      "args": ["scripts/release.sh", "publish"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "focus": true }
+    }
+  ],
+  "inputs": [
+    { "id": "commitMessage", "type": "promptString", "description": "Commit message (used only when there are changes)", "default": "Update Synology Image Assistant" }
+  ]
+}

@@ -14,6 +14,7 @@ import aiohttp
 from aiohttp import web
 from browser_discovery import ORIGIN_PATTERN
 from diagnostics import event as diagnostic
+from browser_presence import BrowserPresence
 
 LIMIT = 32 * 1024 * 1024
 EVENTS = ('capability', 'upload', 'slice_upload', 'download', 'video_upload')
@@ -89,6 +90,9 @@ def create_gateway(origin, core_path, *, mode='preview', ping_interval=25, ping_
         raise ValueError('Invalid gateway mode')
     active = 0
     connections = 0
+    transports = set()
+    stopping = False
+    presence = None
     last_capability = None
     last_request = None
     build = (Path(__file__).resolve().parents[1] / 'VERSION').read_text().strip()
@@ -104,13 +108,16 @@ def create_gateway(origin, core_path, *, mode='preview', ping_interval=25, ping_
                 or request.headers.get('Upgrade', '').lower() != 'websocket'):
             diagnostic('browser_rejected',reason='invalid_origin')
             return web.Response(status=403)
-        if connections >= 4:
+        if stopping or connections >= 4:
             return web.Response(status=503)
         connections += 1
+        transport = request.transport
+        if transport is not None: transports.add(transport)
         try:
             return await handler(request)
         finally:
             connections -= 1
+            transports.discard(transport)
 
     app = web.Application(middlewares=[restrict], client_max_size=LIMIT + 65536)
     sio = acknowledged_server_class(socketio.AsyncServer)(async_mode='aiohttp', transports=['websocket'],
@@ -122,9 +129,32 @@ def create_gateway(origin, core_path, *, mode='preview', ping_interval=25, ping_
     session = None
 
     async def startup(_):
-        nonlocal session
+        nonlocal session, presence
+        presence = BrowserPresence(diagnostic, asyncio.get_running_loop().call_later)
         diagnostic('gateway_started')
         session = aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(core_path), limit=4), trust_env=False)
+
+    async def shutdown(_):
+        nonlocal stopping
+        stopping = True
+        # Normal Exit has already closed core admission and drained work.
+        # Allow in-flight ACK responses to finish before closing idle sockets.
+        deadline = asyncio.get_running_loop().time() + 50
+        while active and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(.05)
+        if not active:
+            if transports:
+                try:
+                    await asyncio.wait_for(sio.eio.disconnect(), timeout=1)
+                except (asyncio.TimeoutError, ValueError, OSError):
+                    pass
+                finally:
+                    for transport in tuple(transports): transport.close()
+            stop_tasks = getattr(sio, 'shutdown', None)
+            if stop_tasks is not None:
+                try: await asyncio.wait_for(stop_tasks(), timeout=2)
+                except asyncio.TimeoutError: pass
+        if presence is not None: presence.close()
 
     async def cleanup(_):
         if session is not None:
@@ -132,6 +162,7 @@ def create_gateway(origin, core_path, *, mode='preview', ping_interval=25, ping_
         diagnostic('gateway_stopped')
 
     app.on_startup.append(startup)
+    app.on_shutdown.append(shutdown)
     app.on_cleanup.append(cleanup)
 
     async def health(_):
@@ -142,17 +173,19 @@ def create_gateway(origin, core_path, *, mode='preview', ping_interval=25, ping_
     app.router.add_get('/health', health)
 
     async def connect(sid, environ, auth=None):
-        accepted=environ.get('HTTP_ORIGIN') == origin
-        diagnostic('browser_connected' if accepted else 'browser_rejected')
+        accepted=not stopping and environ.get('HTTP_ORIGIN') == origin
+        if accepted: presence.connected(sid)
+        elif not stopping: diagnostic('browser_rejected',reason='invalid_origin')
         return accepted
     sio.on('connect', connect)
     async def disconnect(sid, *args):
-        diagnostic('browser_disconnected')
+        if not stopping: presence.disconnected(sid)
     sio.on('disconnect', disconnect)
 
     def handler_for(event):
         async def handler(sid, *args):
             nonlocal active, last_capability, last_request
+            if stopping: return failure(2026)
             try:
                 meta, body = split_request(args)
             except (TypeError, ValueError, UnicodeError, RecursionError):
@@ -196,7 +229,7 @@ def main():
         raise SystemExit('Invalid gateway port')
     app = create_gateway(os.environ.get('ASSISTANT_ORIGIN'), os.environ.get('ASSISTANT_CORE_SOCKET'),
                          mode=os.environ.get('ASSISTANT_MODE', 'preview'))
-    web.run_app(app, host='127.0.0.1', port=port, access_log=None, print=None)
+    web.run_app(app, host='127.0.0.1', port=port, access_log=None, print=None, shutdown_timeout=5)
 
 
 if __name__ == '__main__':

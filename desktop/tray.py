@@ -13,7 +13,8 @@ from control import request
 from lifecycle import command as service_command
 from presentation import connection_status
 from ui_language import tr, current_language
-from diagnostics import event as diagnostic
+from diagnostics import event as diagnostic, record_restart
+from tray_registration import Registration, contains_item
 UNIT = 'synology-image-assistant.service'
 STATE = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'synology-image-assistant'
 SNI = 'org.kde.StatusNotifierItem'
@@ -21,6 +22,8 @@ MENU = 'com.canonical.dbusmenu'
 ITEM_PATH = '/StatusNotifierItem'
 MENU_PATH = '/MenuBar'
 NAME = 'org.kde.StatusNotifierItem.ImageAssistant'
+WATCHER = 'org.kde.StatusNotifierWatcher'
+WATCHER_PATH = '/StatusNotifierWatcher'
 V = GLib.Variant
 
 def interface(name, props, methods, signals):
@@ -38,6 +41,13 @@ class Tray:
         self.loop = GLib.MainLoop()
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.busy = self.polling = False
+        self.stopping = False
+        self.exit_code = 0
+        self.name_owned = False
+        self.watcher_owner = None
+        self.registration_generation = 0
+        self.registration_pending = False
+        self.registration = Registration(diagnostic)
         self.initialized=threading.Event()
         self.activation = None
         self.revision = 1
@@ -62,17 +72,83 @@ class Tray:
         self.bus.register_object(ITEM_PATH,self.sni_info.interfaces[0],self.call,self.prop,None)
         self.bus.register_object(MENU_PATH,self.menu_info.interfaces[0],self.call,self.prop,None)
         self.owner = Gio.bus_own_name_on_connection(self.bus, NAME, Gio.BusNameOwnerFlags.NONE, self.acquired, self.lost)
-        self.watch = Gio.bus_watch_name_on_connection(self.bus,'org.kde.StatusNotifierWatcher',Gio.BusNameWatcherFlags.NONE,self.watcher_up,self.watcher_down)
-    def acquired(self,*args): self.register()
-    def lost(self,*args): self.loop.quit()
-    def watcher_up(self,*args): self.register()
-    def watcher_down(self,*args): pass
-    def register(self):
-        self.bus.call('org.kde.StatusNotifierWatcher','/StatusNotifierWatcher','org.kde.StatusNotifierWatcher','RegisterStatusNotifierItem',V('(s)',(NAME,)),None,Gio.DBusCallFlags.NONE,3000,None,self.registered,None)
-    def registered(self,bus,result,_):
+        self.watch = Gio.bus_watch_name_on_connection(self.bus,WATCHER,Gio.BusNameWatcherFlags.NONE,self.watcher_up,self.watcher_down)
+        self.item_watch = self.bus.signal_subscribe(WATCHER,WATCHER,'StatusNotifierItemUnregistered',WATCHER_PATH,None,Gio.DBusSignalFlags.NONE,self.item_unregistered,None)
+    def acquired(self,*args):
+        self.name_owned = True
+        self.verify_registration()
+    def lost(self,*args):
+        self.name_owned = False
+        if not self.stopping:
+            diagnostic('tray_failed',reason='dbus_name_lost')
+            # Keep the explicit Exit worker alive until it has drained the core.
+            if self.busy: return
+            self.exit_code = 1
+        self.stop()
+    def item_unregistered(self,connection,sender,path,iface,signal_name,parameters,data):
+        if sender == self.watcher_owner and contains_item(parameters.unpack(),NAME,self.bus.get_unique_name(),ITEM_PATH):
+            self.verify_registration()
+    def watcher_up(self,connection,name,owner):
+        self.registration_generation += 1
+        self.registration_pending = False
+        self.watcher_owner = owner
+        self.verify_registration()
+    def watcher_down(self,*args):
+        self.registration_generation += 1
+        self.registration_pending = False
+        self.watcher_owner = None
+        if not self.stopping and not self.busy:
+            self.registration.missing()
+    def verification_tick(self):
+        if self.name_owned and self.watcher_owner is None and not self.stopping and not self.busy:
+            self.registration.missing(); self.registration.failed()
+        self.verify_registration()
+        return not self.stopping
+    def current_registration(self,generation):
+        return (generation == self.registration_generation and self.name_owned
+                and self.watcher_owner is not None and not self.stopping and not self.busy)
+    def verify_registration(self,after_register=False):
+        if self.registration_pending or not self.current_registration(self.registration_generation):
+            return
+        self.registration_pending = True
+        generation = self.registration_generation
+        self.bus.call(self.watcher_owner,WATCHER_PATH,'org.freedesktop.DBus.Properties','Get',
+                      V('(ss)',(WATCHER,'RegisteredStatusNotifierItems')),GLib.VariantType.new('(v)'),
+                      Gio.DBusCallFlags.NONE,3000,None,self.verified,(generation,after_register))
+    def verified(self,bus,result,context):
+        generation,after_register = context
+        try:
+            items = bus.call_finish(result).unpack()[0]
+        except GLib.Error:
+            if generation == self.registration_generation:
+                self.registration_pending = False
+                if self.current_registration(generation):
+                    self.registration.missing(); self.registration.failed()
+            return
+        if generation != self.registration_generation: return
+        self.registration_pending = False
+        if not self.current_registration(generation): return
+        if contains_item(items,NAME,self.bus.get_unique_name(),ITEM_PATH):
+            self.registration.confirmed()
+        elif after_register:
+            self.registration.missing(); self.registration.failed()
+        else:
+            self.registration.missing(); self.register(generation)
+    def register(self,generation):
+        self.registration_pending = True
+        self.bus.call(self.watcher_owner,WATCHER_PATH,WATCHER,'RegisterStatusNotifierItem',
+                      V('(s)',(NAME,)),None,Gio.DBusCallFlags.NONE,3000,None,self.registered,generation)
+    def registered(self,bus,result,generation):
         try: bus.call_finish(result)
-        except GLib.Error as e:
-            print("Tray watcher registration failed:", e.message, file=sys.stderr, flush=True)
+        except GLib.Error:
+            if generation == self.registration_generation:
+                self.registration_pending = False
+                if self.current_registration(generation):
+                    self.registration.missing(); self.registration.failed()
+            return
+        if generation != self.registration_generation: return
+        self.registration_pending = False
+        self.verify_registration(after_register=True)
     def prop(self,conn,sender,path,iface,key): return (self.props if iface==SNI else self.menu_props).get(key)
     def selected(self,i,keys): return {k:v for k,v in self.rows[i].items() if not keys or k in keys}
     def layout(self,i,depth,keys):
@@ -85,7 +161,6 @@ class Tray:
                 if method=='ProvideXdgActivationToken':
                     token=a[0]
                     self.activation=(sender, token, time.monotonic()) if token and len(token)<=8192 else None
-                    print('Tray activation token received:', bool(self.activation), flush=True)
                 elif method=='QuitIndicator': self.action(5)
                 elif method in ('Activate','SecondaryActivate'): self.notify_status()
             elif method=='GetLayout': out=V('(u(ia{sv}av))',(self.revision,self.layout(*a)))
@@ -139,10 +214,14 @@ class Tray:
         self.revision+=1; self.bus.emit_signal(None,MENU_PATH,MENU,'LayoutUpdated',V('(ui)',(self.revision,0)))
     def exit_done(self):
         diagnostic('shutdown_finished',success=True)
-        self.notify(tr('Assistant stopped'),tr('All background services have stopped.'))
-        return self.stop()
+        try: self.notify(tr('Assistant stopped'),tr('All background services have stopped.'))
+        finally: self.stop()
+        return False
     def exit_failed(self):
         diagnostic('shutdown_finished',success=False,reason='shutdown_failed')
+        if not self.name_owned:
+            self.exit_code=1
+            return self.stop()
         self.busy=False; self.rows[5]['enabled']=V('b',True); self.rows[5]['label']=V('s',tr('Exit')); self.update_menu()
         self.notify(tr('Unable to exit'),tr('Service did not finish safely. Retry Exit or check debug logs.')); return False
     def refresh(self):
@@ -183,17 +262,31 @@ class Tray:
     def run(self):
         diagnostic('tray_started')
         self.refresh(); GLib.timeout_add_seconds(3,self.refresh)
+        GLib.timeout_add_seconds(15,self.verification_tick)
         for sig in (signal.SIGINT,signal.SIGTERM): GLibUnix.signal_add(GLib.PRIORITY_DEFAULT,sig,self.stop)
-        try: self.loop.run()
-        finally: diagnostic('tray_stopped')
-    def stop(self): self.loop.quit(); return False
+        threading.Thread(target=record_restart,args=('tray',),daemon=True).start()
+        try:
+            if not self.stopping: self.loop.run()
+        except Exception:
+            self.exit_code=1
+            diagnostic('tray_failed',reason='unexpected_tray_exit')
+            raise
+        finally: diagnostic('tray_stopped',success=self.exit_code==0)
+        return self.exit_code
+    def stop(self):
+        self.stopping=True
+        self.loop.quit()
+        return False
 
 if __name__=='__main__':
     lock=Path(os.environ['XDG_RUNTIME_DIR'])/'synology-image-assistant-tray.lock'
     fd=os.open(lock,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
     try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError: sys.exit(0)
-    tray=Tray()
+    try: tray=Tray()
+    except Exception:
+        diagnostic('tray_failed',reason='startup_failed')
+        raise
     conf=Path(os.environ.get('XDG_CONFIG_HOME',Path.home()/'.config'))/'synology-image-assistant/service.json'
     def initialize():
         try:
@@ -205,4 +298,4 @@ if __name__=='__main__':
         try: initialize()
         finally: tray.initialized.set()
     threading.Thread(target=initialize_and_signal,daemon=True).start()
-    tray.run()
+    raise SystemExit(tray.run())

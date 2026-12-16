@@ -1,6 +1,6 @@
 # Security policy
 
-Synology Image Assistant is an unofficial independent project. Version 1.0.0 is not independently security audited or production certified.
+Synology Image Assistant is an unofficial independent project. Version 1.0.1 is not independently security audited or production certified.
 
 ## Trust model
 

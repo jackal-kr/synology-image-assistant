@@ -1,4 +1,4 @@
-# Security model — 1.0.0
+# Security model — 1.0.1
 
 ## Why the Linux assistant adds restrictions
 

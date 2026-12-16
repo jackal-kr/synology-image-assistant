@@ -14,7 +14,7 @@ APP='io.github.jackal_kr.SynologyImageAssistant'
 ICON='io.github.jackal_kr.SynologyImageAssistant.Community'
 class App(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP,flags=Gio.ApplicationFlags.FLAGS_NONE)
+        super().__init__(application_id=APP,flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
         self.initial_about=False
         self.add_main_option('about',0,GLib.OptionFlags.NONE,GLib.OptionArg.NONE,'Show About',None)
     def do_handle_local_options(self,options):
@@ -53,7 +53,10 @@ class App(Adw.Application):
         else:
             self.settings()
     def about(self):
-        w=Adw.AboutWindow(application_name='Synology Image Assistant',application_icon=ICON,version=(ROOT/'VERSION').read_text().strip(),developer_name='JOD',website='https://github.com/jackal-kr/synology-image-assistant',comments=tr('Unofficial companion for the official Synology browser extension.'),license_type=Gtk.License.GPL_3_0); w.set_application(self); w.set_developers(['JOD']); w.present()
+        # Adw.Dialog needs a parent; tray About opens Settings if necessary.
+        if not getattr(self,'window',None): self.settings()
+        d=Adw.AboutDialog(application_name='Synology Image Assistant',application_icon=ICON,version=(ROOT/'VERSION').read_text().strip(),developer_name='JOD',website='https://github.com/jackal-kr/synology-image-assistant',comments=tr('Unofficial companion for the official Synology browser extension.'),license_type=Gtk.License.GPL_3_0,developers=['JOD'])
+        d.present(self.window)
     def settings(self):
         if getattr(self,'window',None): self.window.present(); return
         w=Adw.ApplicationWindow(application=self,title='Synology Image Assistant',default_width=440,resizable=False); self.window=w
@@ -115,9 +118,9 @@ class App(Adw.Application):
             GLib.idle_add(apply)
         threading.Thread(target=work,daemon=True).start()
     def message(self,w,msg):
-        d=Adw.MessageDialog(transient_for=w,heading=msg); d.add_response('ok',tr('OK')); d.present()
+        d=Adw.AlertDialog(heading=msg); d.add_response('ok',tr('OK')); d.set_close_response('ok'); d.present(w)
     def clear_logs(self,w):
-        d=Adw.MessageDialog(transient_for=w,heading=tr('Clear debug logs?'),body=tr('All retained diagnostic events will be deleted. New events will continue to be recorded.'))
+        d=Adw.AlertDialog(heading=tr('Clear debug logs?'),body=tr('All retained diagnostic events will be deleted. New events will continue to be recorded.'))
         d.add_response('cancel',tr('Cancel')); d.add_response('clear',tr('Clear'))
         d.set_response_appearance('clear',Adw.ResponseAppearance.DESTRUCTIVE)
         d.set_default_response('cancel'); d.set_close_response('cancel')
@@ -128,22 +131,29 @@ class App(Adw.Application):
                 clear_logs()
             except (OSError,ValueError): self.message(w,tr('Could not clear debug logs'))
             else: self.message(w,tr('Debug logs cleared'))
-        d.connect('response',response); d.present()
+        d.connect('response',response); d.present(w)
     def export(self,w):
-        # Export bounded structured events, never raw journals or request data.
-        dialog=Gtk.FileChooserNative(title=tr('Export debug information'),transient_for=w,action=Gtk.FileChooserAction.SAVE,accept_label=tr('Save')); dialog.set_current_name('image-assistant-debug.txt')
-        def response(d,r):
-            if r==Gtk.ResponseType.ACCEPT:
+        # Asynchronous native chooser; cancel is not an export failure.
+        dialog=Gtk.FileDialog(title=tr('Export debug information'),accept_label=tr('Save'),initial_name='image-assistant-debug.txt')
+        codecs='\n'.join(k+': '+v.get_label() for k,v in self.rows.items())
+        def response(d,result,*_):
+            try:
+                file=d.save_finish(result)
+            except GLib.Error as exc:
+                if not (exc.matches(Gtk.dialog_error_quark(),Gtk.DialogError.DISMISSED) or exc.matches(Gio.io_error_quark(),Gio.IOErrorEnum.CANCELLED)):
+                    self.message(w,tr('Export failed'))
+                return
+            try:
+                path=file.get_path()
+                if path is None: raise ValueError('Local report path required')
+                import urllib.request,json
                 try:
-                    import urllib.request,json
-                    try:
-                        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:18766/health',timeout=2) as res: health=json.load(res)
-                        health={k:health.get(k) for k in ('service','build','gateway','mode','active_requests','last_capability_ms')}
-                    except Exception: health={'service':'unavailable'}
-                    from diagnostics import export_text, write_report
-                    path=d.get_file().get_path(); write_report(path,'Synology Image Assistant '+(ROOT/'VERSION').read_text().strip()+'\n'+json.dumps(health,indent=2)+'\n'+ '\n'.join(k+': '+v.get_label() for k,v in self.rows.items())+'\n\nDiagnostic events (UTC; private IP addresses may be present):\n'+export_text())
-                except Exception: self.message(w,tr('Export failed'))
-            d.destroy()
-        dialog.connect('response',response); dialog.show()
+                    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:18766/health',timeout=2) as res: health=json.load(res)
+                    health={k:health.get(k) for k in ('service','build','gateway','mode','active_requests','last_capability_ms')}
+                except Exception: health={'service':'unavailable'}
+                from diagnostics import export_text, write_report
+                write_report(path,'Synology Image Assistant '+(ROOT/'VERSION').read_text().strip()+'\n'+json.dumps(health,indent=2)+'\n'+codecs+'\n\nDiagnostic events (UTC; private IP addresses may be present):\n'+export_text())
+            except Exception: self.message(w,tr('Export failed'))
+        dialog.save(w,None,response)
 if __name__=='__main__':
     raise SystemExit(App().run(sys.argv))

@@ -18,4 +18,6 @@ os.environ.update(ASSISTANT_ORIGIN=origin,ASSISTANT_ENDPOINT=endpoint,ASSISTANT_
 if trust.exists(): os.environ['ASSISTANT_TRUST_FILE']=str(trust)
 else: os.environ.pop('ASSISTANT_TRUST_FILE',None)
 # Actual direct requests enforce endpoint-bound TLS policy; startup does not require an online NAS.
+from diagnostics import record_restart
+record_restart('backend')
 os.execv('/bin/bash',['bash',str(root/'scripts/run.sh')])

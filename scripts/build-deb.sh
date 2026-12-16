@@ -1,18 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")/.."
+version=$(cat VERSION)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release VERSION" >&2; exit 1; }
 out=$(realpath -m "${1:-dist}"); mkdir -p "$out"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 p=$work/pkg; name=synology-image-assistant; root=$p/usr/share/$name
 mkdir -p "$p/DEBIAN" "$root" "$p/usr/bin" "$p/usr/lib/systemd/user" "$p/usr/share/applications" "$p/usr/share/icons/hicolor/scalable/apps" "$p/usr/share/icons/hicolor/128x128/apps" "$p/usr/share/doc/$name"
 cat > "$p/DEBIAN/control" <<EOF
 Package: $name
-Version: 1.0.0
+Version: $version
 Architecture: all
 Section: graphics
 Priority: optional
 Maintainer: Synology Image Assistant contributors
-Depends: python3, python3-socketio, python3-aiohttp, python3-pil, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), gir1.2-gdkpixbuf-2.0, gir1.2-glib-2.0, ffmpeg, libheif-examples, iproute2, systemd, bash, openssl, libnotify-bin
+Depends: python3, python3-socketio, python3-aiohttp, python3-pil, python3-gi, gir1.2-gtk-4.0 (>= 4.10), gir1.2-adw-1 (>= 1.5), gir1.2-gdkpixbuf-2.0, gir1.2-glib-2.0, ffmpeg, libheif-examples, iproute2, systemd, bash, openssl, libnotify-bin
 Conflicts: synology-image-assistant-linux
 Description: Unofficial tray companion for Synology Photos
  Python-only media processing for the official Firefox extension.
@@ -61,8 +63,12 @@ EOF
 cat > "$p/usr/lib/systemd/user/$name-tray.service" <<EOF
 [Unit]
 Description=Synology Image Assistant tray
+StartLimitIntervalSec=60
+StartLimitBurst=3
 [Service]
 ExecStart=/usr/bin/python3 /usr/share/$name/desktop/tray.py
+Restart=on-failure
+RestartSec=5
 UMask=0077
 EOF
 cat > "$p/usr/share/applications/io.github.jackal_kr.SynologyImageAssistant.desktop" <<EOF
@@ -81,4 +87,4 @@ cp desktop/icons/io.github.jackal_kr.SynologyImageAssistant.svg "$p/usr/share/ic
 cp desktop/icons/io.github.jackal_kr.SynologyImageAssistant.Community.png "$p/usr/share/icons/hicolor/128x128/apps/"
 cp LICENSE "$p/usr/share/doc/$name/copyright"; cp README.md CHANGELOG.md SECURITY.md "$p/usr/share/doc/$name/"; cp docs/*.md "$p/usr/share/doc/$name/"
 find "$p" -type d -name __pycache__ -prune -exec rm -rf {} +
-dpkg-deb --root-owner-group --build "$p" "$out/${name}_1.0.0_all.deb"
+dpkg-deb --root-owner-group --build "$p" "$out/${name}_${version}_all.deb"
