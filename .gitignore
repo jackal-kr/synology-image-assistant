@@ -1,13 +1,8 @@
 __pycache__/
 *.py[cod]
-.venv/
 .pytest_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-build/
+.venv/
 dist/
-*.egg-info/
 *.deb
 *.log
 .env
