@@ -99,3 +99,5 @@ Open the repository folder in VS Code. Use **Terminal → Run Task** (or `Ctrl+S
 3. **Publish dist**: require authenticated GitHub CLI (`gh auth login`), a clean `main` matching `origin/main`, and a matching version section in `CHANGELOG.md`. Rebuild from the committed source, create a source ZIP and SHA-256 checksums in `dist/`, show release notes and request confirmation before creating the tag and release. Existing releases are never overwritten. Run acceptance tests before publishing; these tasks do not run the test suite automatically.
 
 For subsequent releases, update `VERSION` and `CHANGELOG.md`, build and test, push, then publish. Build outputs are ignored by Git. These tasks are intended for the maintainer's `jackal-kr/synology-image-assistant` repository.
+
+Maintainers can optionally [publish a signed APT repository](docs/APT.md) using VS Code task 4 after a release.
